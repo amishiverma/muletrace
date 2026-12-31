@@ -696,12 +696,40 @@ export interface MuleSupportingContext {
   tx_count: number;
 }
 
+export interface MuleConfig {
+  risk_threshold: number;
+  pass_through_cutoff: number;
+  rapid_window_seconds: number;
+  shared_device_weight: number;
+  rapid_pass_through_weight: number;
+  fan_min_txs: number;
+  fan_min_amount_inr: number;
+  fan_weight: number;
+  new_kyc_days: number;
+  volume_spike_multiplier: number;
+}
+
+export interface MuleEventLogItem {
+  kind: string;
+  message: string;
+  timestamp_utc: string;
+}
+
+export interface MuleTraceResult {
+  start_account: string;
+  trail_accounts: string[];
+  trail_tx_ids: string[];
+  hop_count: number;
+  total_moved_inr: number;
+}
+
 export interface MuleAlertItem {
   account_id: string;
   holder_label: string;
   upi_handle: string;
   risk_score: number;
   risk_level: "HIGH" | "MEDIUM" | "LOW" | "CLEARED";
+  analyst_verdict?: "escalated" | "false_positive" | null;
   pattern_detected?: string;
   plain_language_reasons: string[];
   supporting_context: MuleSupportingContext;
@@ -736,6 +764,11 @@ export interface MuleGraphResponse {
   alerts: MuleAlertItem[];
   cleared_accounts: MuleAlertItem[];
   metrics: MuleMetrics;
+  active_config?: MuleConfig;
+  default_config?: MuleConfig;
+  analyst_verdicts?: Record<string, string>;
+  event_log?: MuleEventLogItem[];
+  newly_flagged_accounts?: string[];
   review_notice: string;
 }
 
@@ -765,5 +798,5 @@ export function useMuleTraceData(scenario: string) {
     fetchMuleGraph(scenario);
   }, [scenario]);
 
-  return { data, loading, error, refetch: () => fetchMuleGraph(scenario) };
+  return { data, setData, loading, error, refetch: () => fetchMuleGraph(scenario) };
 }

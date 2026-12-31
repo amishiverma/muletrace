@@ -42,12 +42,17 @@ from backend.api.simulation import (
     AlertStatusResponse,
     simulation_engine,
 )
+from pydantic import BaseModel, Field
+
 from backend.mule_engine import (
     SCENARIO_CATALOG,
+    DEFAULT_CONFIG,
     analyze_mule_network,
+    trace_downstream_trail,
     evaluate_detection,
     generate_case_summary,
     export_subgraph,
+    mule_session,
 )
 
 # ── App Init ───────────────────────────────────────────────────────────────────
@@ -334,7 +339,69 @@ def simulation_reset() -> dict[str, Any]:
     return simulation_engine.reset()
 
 
-# ── MuleTrace India Endpoints ─────────────────────────────────────────────────
+# ── MuleTrace India Endpoints (Live Executable Engine) ───────────────────────
+
+class MuleAnalyzeRequest(BaseModel):
+    scenario: str = "common_synthetic"
+    risk_threshold: int | None = Field(default=None, ge=10, le=95)
+    pass_through_cutoff: float | None = Field(default=None, ge=0.1, le=1.0)
+    rapid_window_seconds: int | None = Field(default=None, ge=10, le=600)
+    shared_device_weight: int | None = Field(default=None, ge=0, le=60)
+    fan_min_txs: int | None = Field(default=None, ge=2, le=10)
+    fan_weight: int | None = Field(default=None, ge=0, le=60)
+
+
+class MuleInjectTxRequest(BaseModel):
+    scenario: str = "common_synthetic"
+    from_account: str
+    to_account: str
+    amount_inr: float = Field(gt=0)
+    device_id: str = "DEV-9921"
+    beneficiary_id: str = "BEN-VPA-77"
+    channel: str = "UPI"
+    delay_seconds: int = Field(default=35, ge=1, le=3600)
+
+
+class MulePlaybookRequest(BaseModel):
+    scenario: str = "common_synthetic"
+    playbook_id: str
+
+
+class MuleVerdictRequest(BaseModel):
+    scenario: str = "common_synthetic"
+    account_id: str
+    verdict: str | None = None  # 'escalated' | 'false_positive' | 'clear' | None
+
+
+class MuleUploadRequest(BaseModel):
+    scenario: str = "common_synthetic"
+    format: str = "csv"  # 'csv' | 'json'
+    content: str
+
+
+def _build_mule_response(scenario: str) -> dict[str, Any]:
+    override = simulation_engine._simulated_mule_scenario if (
+        simulation_engine.is_under_attack
+        and simulation_engine._simulated_mule_scenario is not None
+        and scenario in ("common_synthetic", simulation_engine._simulated_mule_scenario.get("scenario"))
+    ) else None
+    graph_data = mule_session.get_graph(scenario=scenario, override_graph=override)
+    cfg = mule_session.get_config(scenario)
+    verdicts = mule_session.get_verdicts(scenario)
+    analysis = analyze_mule_network(graph_data, config=cfg, analyst_verdicts=verdicts)
+    metrics = evaluate_detection(graph_data["accounts"], analysis["alerts"])
+    return {
+        **graph_data,
+        "alerts": analysis["alerts"],
+        "cleared_accounts": analysis["cleared_accounts"],
+        "metrics": metrics,
+        "active_config": analysis["applied_config"],
+        "default_config": DEFAULT_CONFIG,
+        "analyst_verdicts": verdicts,
+        "event_log": mule_session.get_event_log(scenario),
+        "review_notice": analysis["review_notice"],
+    }
+
 
 @app.get("/mule/scenarios", tags=["MuleTrace"])
 @app.get("/api/v1/mule/scenarios", tags=["MuleTrace"])
@@ -348,17 +415,102 @@ def mule_scenarios() -> dict[str, Any]:
 def mule_graph(
     scenario: str = Query("common_synthetic", description="Scenario ID"),
 ) -> dict[str, Any]:
-    """Return full synthetic transaction graph, explainable alerts, cleared accounts, and evaluation metrics."""
-    graph_data = simulation_engine.get_mule_graph(scenario=scenario)
-    analysis = analyze_mule_network(graph_data)
-    metrics = evaluate_detection(graph_data["accounts"], analysis["alerts"])
-    return {
-        **graph_data,
-        "alerts": analysis["alerts"],
-        "cleared_accounts": analysis["cleared_accounts"],
-        "metrics": metrics,
-        "review_notice": analysis["review_notice"],
-    }
+    """Return full live transaction graph, explainable alerts, cleared accounts, metrics, config, and event log."""
+    return _build_mule_response(scenario)
+
+
+@app.post("/mule/analyze", tags=["MuleTrace"])
+@app.post("/api/v1/mule/analyze", tags=["MuleTrace"])
+def mule_analyze(payload: MuleAnalyzeRequest) -> dict[str, Any]:
+    """Update tunable detection parameters (What-If Lab) and re-run detection live."""
+    overrides = payload.model_dump(exclude={"scenario"}, exclude_none=True)
+    mule_session.update_config(payload.scenario, overrides)
+    return _build_mule_response(payload.scenario)
+
+
+@app.post("/mule/inject-tx", tags=["MuleTrace"])
+@app.post("/api/v1/mule/inject-tx", tags=["MuleTrace"])
+def mule_inject_tx(payload: MuleInjectTxRequest) -> dict[str, Any]:
+    """Inject a live UPI/IMPS/NEFT transfer and re-evaluate the graph immediately."""
+    before_alerts = {a["account_id"] for a in _build_mule_response(payload.scenario)["alerts"]}
+    tx = mule_session.inject_transfer(
+        scenario=payload.scenario,
+        from_account=payload.from_account.strip().upper(),
+        to_account=payload.to_account.strip().upper(),
+        amount_inr=payload.amount_inr,
+        device_id=payload.device_id.strip().upper(),
+        beneficiary_id=payload.beneficiary_id.strip().upper(),
+        channel=payload.channel.strip().upper(),
+        delay_seconds=payload.delay_seconds,
+    )
+    after = _build_mule_response(payload.scenario)
+    newly_flagged = [a["account_id"] for a in after["alerts"] if a["account_id"] not in before_alerts]
+    return {**after, "injected_tx": tx, "newly_flagged_accounts": newly_flagged}
+
+
+@app.post("/mule/playbook", tags=["MuleTrace"])
+@app.post("/api/v1/mule/playbook", tags=["MuleTrace"])
+def mule_playbook(payload: MulePlaybookRequest) -> dict[str, Any]:
+    """Execute a one-click live attack playbook on the active graph."""
+    before_alerts = {a["account_id"] for a in _build_mule_response(payload.scenario)["alerts"]}
+    try:
+        pb = mule_session.run_playbook(payload.scenario, payload.playbook_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    after = _build_mule_response(payload.scenario)
+    newly_flagged = [a["account_id"] for a in after["alerts"] if a["account_id"] not in before_alerts]
+    return {**after, "playbook_result": pb, "newly_flagged_accounts": newly_flagged}
+
+
+@app.post("/mule/verdict", tags=["MuleTrace"])
+@app.post("/api/v1/mule/verdict", tags=["MuleTrace"])
+def mule_verdict(payload: MuleVerdictRequest) -> dict[str, Any]:
+    """Apply or clear an analyst verdict ('escalated' | 'false_positive' | 'clear') and re-score live."""
+    if payload.verdict not in (None, "clear", "escalated", "false_positive"):
+        raise HTTPException(status_code=400, detail="verdict must be escalated, false_positive, or clear")
+    mule_session.set_verdict(payload.scenario, payload.account_id, payload.verdict)
+    return _build_mule_response(payload.scenario)
+
+
+@app.post("/mule/upload", tags=["MuleTrace"])
+@app.post("/api/v1/mule/upload", tags=["MuleTrace"])
+def mule_upload(payload: MuleUploadRequest) -> dict[str, Any]:
+    """Upload a custom CSV or JSON transaction graph directly into the live engine."""
+    import json as _json
+    try:
+        if payload.format.lower() == "json":
+            parsed = _json.loads(payload.content)
+            if not isinstance(parsed, dict) or "accounts" not in parsed or "transfers" not in parsed:
+                raise ValueError("JSON must contain 'accounts' and 'transfers' arrays.")
+            parsed.setdefault("scenario", payload.scenario)
+            parsed.setdefault("scenario_meta", {"name": "Uploaded JSON Graph", "description": "Custom uploaded transaction graph."})
+            parsed.setdefault("devices", [])
+            parsed.setdefault("beneficiaries", [])
+            mule_session.set_graph(payload.scenario, parsed, reason="json_upload")
+        else:
+            mule_session.load_csv_transfers(payload.scenario, payload.content)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return _build_mule_response(payload.scenario)
+
+
+@app.get("/mule/trace/{account_id}", tags=["MuleTrace"])
+@app.get("/api/v1/mule/trace/{account_id}", tags=["MuleTrace"])
+def mule_trace(
+    account_id: str,
+    scenario: str = Query("common_synthetic", description="Scenario ID"),
+) -> dict[str, Any]:
+    """Trace chronological downstream money trail from an account."""
+    graph_data = mule_session.get_graph(scenario=scenario)
+    return trace_downstream_trail(account_id, graph_data.get("transfers", []))
+
+
+@app.post("/mule/reset", tags=["MuleTrace"])
+@app.post("/api/v1/mule/reset", tags=["MuleTrace"])
+def mule_reset(scenario: str = Query("common_synthetic", description="Scenario ID")) -> dict[str, Any]:
+    """Reset the live MuleTrace scenario back to its clean synthetic baseline."""
+    mule_session.reset(scenario)
+    return _build_mule_response(scenario)
 
 
 @app.get("/mule/alerts", tags=["MuleTrace"])
@@ -367,15 +519,14 @@ def mule_alerts(
     scenario: str = Query("common_synthetic", description="Scenario ID"),
 ) -> dict[str, Any]:
     """Return prioritised account-behaviour alerts and cleared legitimate accounts."""
-    graph_data = simulation_engine.get_mule_graph(scenario=scenario)
-    analysis = analyze_mule_network(graph_data)
-    metrics = evaluate_detection(graph_data["accounts"], analysis["alerts"])
+    full = _build_mule_response(scenario)
     return {
-        "scenario": graph_data["scenario"],
-        "alerts": analysis["alerts"],
-        "cleared_accounts": analysis["cleared_accounts"],
-        "metrics": metrics,
-        "review_notice": analysis["review_notice"],
+        "scenario": full["scenario"],
+        "alerts": full["alerts"],
+        "cleared_accounts": full["cleared_accounts"],
+        "metrics": full["metrics"],
+        "active_config": full["active_config"],
+        "review_notice": full["review_notice"],
     }
 
 
@@ -386,9 +537,8 @@ def mule_alert_detail(
     scenario: str = Query("common_synthetic", description="Scenario ID"),
 ) -> dict[str, Any]:
     """Return plain-language reasons and supporting context for a single account."""
-    graph_data = simulation_engine.get_mule_graph(scenario=scenario)
-    analysis = analyze_mule_network(graph_data)
-    all_items = analysis["alerts"] + analysis["cleared_accounts"]
+    full = _build_mule_response(scenario)
+    all_items = full["alerts"] + full["cleared_accounts"]
     item = next((x for x in all_items if x["account_id"] == account_id), None)
     if item is None:
         raise HTTPException(status_code=404, detail=f"Account {account_id} not found")
@@ -402,8 +552,12 @@ def mule_case_summary(
     scenario: str = Query("common_synthetic", description="Scenario ID"),
 ) -> dict[str, Any]:
     """Auto-generate an investigator case summary for the selected account."""
-    graph_data = simulation_engine.get_mule_graph(scenario=scenario)
-    analysis = analyze_mule_network(graph_data)
+    graph_data = mule_session.get_graph(scenario=scenario)
+    analysis = analyze_mule_network(
+        graph_data,
+        config=mule_session.get_config(scenario),
+        analyst_verdicts=mule_session.get_verdicts(scenario),
+    )
     summary = generate_case_summary(account_id, graph_data, analysis)
     if "error" in summary:
         raise HTTPException(status_code=404, detail=summary["error"])
@@ -418,8 +572,12 @@ def mule_export_graph(
     format: str = Query("json", description="Export format: json or graphml"),
 ) -> Any:
     """Export the suspicious connected network around an account as JSON or GraphML."""
-    graph_data = simulation_engine.get_mule_graph(scenario=scenario)
-    analysis = analyze_mule_network(graph_data)
+    graph_data = mule_session.get_graph(scenario=scenario)
+    analysis = analyze_mule_network(
+        graph_data,
+        config=mule_session.get_config(scenario),
+        analyst_verdicts=mule_session.get_verdicts(scenario),
+    )
     exported = export_subgraph(account_id, graph_data, analysis, fmt=format)
     if isinstance(exported, dict) and "error" in exported:
         raise HTTPException(status_code=404, detail=exported["error"])

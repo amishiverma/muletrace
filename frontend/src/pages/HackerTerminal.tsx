@@ -33,6 +33,7 @@ export default function HackerTerminal() {
   const [amountUsd, setAmountUsd] = useState(42000000);
   const [mixerRoute, setMixerRoute] = useState(MIXER_ROUTES[0]);
   const [fractureDepth, setFractureDepth] = useState(38);
+  const [muleScenario, setMuleScenario] = useState("mule_ring");
 
   // 2. Execution State
   const [status, setStatus] = useState<"idle" | "broadcasting" | "breached">("idle");
@@ -52,6 +53,7 @@ export default function HackerTerminal() {
       mixer_route: mixerRoute,
       wallet_splits: Number(fractureDepth),
       peel_chain_depth: Number(fractureDepth),
+      mule_scenario: muleScenario,
     };
 
     try {
@@ -228,7 +230,34 @@ export default function HackerTerminal() {
 
             <div>
               <label className="text-xs font-mono text-zinc-400 block mb-2">
-                Capital Drained (USD)
+                MuleTrace UPI Scam Pattern (Live Sync)
+              </label>
+              <div className="grid grid-cols-2 gap-1.5">
+                {[
+                  { id: "mule_ring", label: "Mule Ring" },
+                  { id: "fan_out", label: "Fan-Out Split" },
+                  { id: "fan_in", label: "Fan-In Agg" },
+                  { id: "rapid_onward", label: "Rapid Onward" },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setMuleScenario(opt.id)}
+                    className={`px-2.5 py-2 text-[11px] font-mono rounded-xl border transition cursor-pointer ${
+                      muleScenario === opt.id
+                        ? "bg-red-500/20 border-red-500/50 text-red-200 font-bold"
+                        : "bg-white/[0.02] border-white/[0.08] text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="text-xs font-mono text-zinc-400 block mb-2">
+                Capital Drained (USD / INR Mule Flow)
               </label>
               <input
                 type="number"

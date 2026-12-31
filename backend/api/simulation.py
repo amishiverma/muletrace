@@ -500,7 +500,7 @@ class SimulationEngine:
         self._simulated_osint = osint_posts
         self._simulated_chain = chain_txs
 
-        from backend.mule_engine import generate_mule_scenario
+        from backend.mule_engine import generate_mule_scenario, mule_session
         scen = req.mule_scenario or "fan_out"
         self._simulated_mule_scenario = generate_mule_scenario(
             scenario=scen,
@@ -508,6 +508,9 @@ class SimulationEngine:
             custom_amount_inr=req.amount_usd,
             custom_splits=max(3, min(8, req.wallet_splits)),
         )
+        mule_session.set_graph(scen, self._simulated_mule_scenario, reason="hacker_launch")
+        if scen != "common_synthetic":
+            mule_session.set_graph("common_synthetic", self._simulated_mule_scenario, reason="hacker_launch")
 
         return {
             "status": "breach_active",
